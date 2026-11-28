@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 HEX = "ffffff 000000 808080 ff0000 ff8000 ffff00 00c040 59cfff 1955d1 8629b9".split()
 RGB = [tuple(bytes.fromhex(c)) for c in HEX]
@@ -13,6 +13,7 @@ DIGIT = {c: str(i) for i, c in enumerate(RGB)}
 LAYER = re.compile(r"CUBEREYE_00_X(0|[1-9][0-9]?)_Z(0|[1-9][0-9]?)\.(tsv|png)\Z", re.I)
 MAX_CELLS = 1_000_000
 MAX_PIXELS = 20_000_000
+CELL_KEY = "cubereye_cell"
 
 
 def parse(text):
@@ -43,9 +44,19 @@ def encode(rows, cell):
     return im.resize((w*cell, h*cell), Image.Resampling.NEAREST)
 
 
-def decode(im, cell):
+def decode(im, cell=None):
     if im.format != "PNG" or im.mode != "RGB" or "transparency" in im.info:
         raise ValueError("Expected an opaque RGB PNG from this codec")
+    if CELL_KEY in im.info:
+        raw = im.info[CELL_KEY]
+        if not isinstance(raw, str) or re.fullmatch(r"[1-9][0-9]{0,3}", raw) is None:
+            raise ValueError("Invalid CyberEye cell size in PNG metadata")
+        stored = int(raw)
+        if cell is not None and cell != stored:
+            raise ValueError(f"--cell {cell} conflicts with PNG cell size {stored}")
+        cell = stored
+    elif cell is None:
+        raise ValueError("PNG has no CyberEye cell size; supply --cell explicitly for a legacy PNG")
     w, h = im.size
     if cell < 1 or w*h > MAX_PIXELS or w % cell or h % cell or (w//cell)*(h//cell) > MAX_CELLS:
         raise ValueError("Image size does not match cell size or exceeds limits")
@@ -54,9 +65,11 @@ def decode(im, cell):
         row = []
         for x in range(0, w, cell):
             p = im.getpixel((x, y))
-            block = im.crop((x, y, x+cell, y+cell))
-            if p not in DIGIT or block.getextrema() != tuple((v,v) for v in p):
-                raise ValueError(f"Cell ({x//cell+1}, {y//cell+1}) is not a solid palette color")
+            if p not in DIGIT or (
+                cell > 1
+                and im.crop((x, y, x+cell, y+cell)).getextrema() != tuple((v, v) for v in p)
+            ):
+                raise ValueError(f"Row {y//cell+1}, column {x//cell+1}: expected a solid palette color")
             row.append(DIGIT[p])
         rows.append(row)
     return rows
@@ -83,11 +96,11 @@ def pack(paths, output):
     if sorted(layers) != list(range(len(layers))):
         raise ValueError("Layer sequence must start at 0 and advance by N+1 without gaps")
     manifest = {
-        "format": "cubereye-stack-v1",
+        "format": "cubereye-stack-v2",
         "rows": shape[0],
         "columns": shape[1],
         "orientation": "TSV row 1 = image top; column A = image left",
-        "attention_center_layer": "X0_Z0",
+        "origin_layer": "X0_Z0",
         "geometry": "undefined; Xn_Zn labels identify order only",
         "composition": "none; all layer values retained independently",
         "palette_rgb_hex": HEX,
@@ -108,7 +121,9 @@ def main():
         a = sub.add_parser(cmd)
         a.add_argument("source", type=Path)
         a.add_argument("output", type=Path)
-        a.add_argument("--cell", type=int, default=1)
+        a.add_argument("--cell", type=int, default=1 if cmd == "encode" else None,
+                       help="pixel width/height of one cell (default: 1)" if cmd == "encode"
+                       else "verify the stored cell size, or specify it for a legacy PNG")
     a = sub.add_parser("stack")
     a.add_argument("output", type=Path)
     a.add_argument("layers", type=Path, nargs="+")
@@ -125,8 +140,10 @@ def main():
             if a.cmd == "encode":
                 rows = parse(a.source.read_text(encoding="utf-8-sig"))
                 im = encode(rows, a.cell)
+                metadata = PngImagePlugin.PngInfo()
+                metadata.add_text(CELL_KEY, str(a.cell))
                 with a.output.open("xb") as f:
-                    im.save(f, format="PNG")
+                    im.save(f, format="PNG", pnginfo=metadata)
             else:
                 with Image.open(a.source) as im:
                     rows = decode(im, a.cell)
